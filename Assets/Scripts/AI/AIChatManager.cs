@@ -63,6 +63,7 @@ public class AIChatManager : MonoBehaviour
     [Header("=== 动态数据源（运行时自动收集）===")]
     public bool enablePositionData = true;      // 是否添加位置信息
     public bool enableMapData = true;           // 是否添加地图信息
+    public bool enableBackpackData = true;      // 是否添加背包信息
     public bool enableFunctionList = true;      // 是否添加功能列表
 
     [Header("=== 功能列表（告诉AI可以做什么）===")]
@@ -71,22 +72,19 @@ public class AIChatManager : MonoBehaviour
     [Header("=== 游戏组件引用 ===")]
     public AIMovement aiMovement;
     public MapManager mapManager;
+    public Backpack backpack;                   // 背包引用
 
-    // ========== 公开的对话历史（用于调试和测试）==========
-    [Header("=== 对话历史（只读，用于调试）===")]
+    // ========== 公开的对话历史 ==========
     [SerializeField]
     private List<SimpleMessage> conversationHistory = new List<SimpleMessage>();
 
-    // 公开的对话历史数组（供外部访问）
     public SimpleMessage[] ConversationHistory => conversationHistory.ToArray();
-
-    // 最后发送给AI的完整请求（用于调试）
-    private string lastSentJson = "";
     public string LastSentJson => lastSentJson;
 
-    // 上次发送的数据记录
+    private string lastSentJson = "";
     private Vector3Int lastSentPosition;
     private string lastSentMapInfo = "";
+    private string lastSentBackpackInfo = "";
 
     void Start()
     {
@@ -94,10 +92,16 @@ public class AIChatManager : MonoBehaviour
         if (aiMovement == null) aiMovement = FindObjectOfType<AIMovement>();
         if (mapManager == null) mapManager = FindObjectOfType<MapManager>();
 
+        // 查找背包
+        if (backpack == null && aiMovement != null)
+            backpack = aiMovement.GetComponent<Backpack>();
+        if (backpack == null)
+            backpack = FindObjectOfType<Backpack>();
+
         // 初始化默认功能列表
         InitializeDefaultFunctions();
 
-        // 初始化系统提示词（只添加一次）
+        // 初始化系统提示词
         conversationHistory.Clear();
         conversationHistory.Add(new SimpleMessage { role = "system", content = baseSystemPrompt });
 
@@ -107,9 +111,6 @@ public class AIChatManager : MonoBehaviour
 
         AppendToChat("AI: 你好！我是你的AI助手，有什么可以帮你的吗？");
         UpdateStatus("就绪");
-
-        // 打印初始状态（调试用）
-        Debug.Log($"[AIChatManager] 初始化完成，系统提示词长度: {baseSystemPrompt.Length}");
     }
 
     void InitializeDefaultFunctions()
@@ -141,16 +142,12 @@ public class AIChatManager : MonoBehaviour
     {
         UpdateStatus("AI思考中...");
 
-        // ========== 核心：构建增强的用户消息 ==========
+        // 构建增强的用户消息
         string enhancedUserMessage = BuildEnhancedMessage(userMessage);
 
-        // 添加到对话历史
         conversationHistory.Add(new SimpleMessage { role = "user", content = enhancedUserMessage });
-
-        // 限制历史长度
         TrimHistory();
 
-        // 构建请求
         SimpleChatRequest request = new SimpleChatRequest
         {
             model = modelName,
@@ -160,10 +157,9 @@ public class AIChatManager : MonoBehaviour
         };
 
         string jsonBody = JsonConvert.SerializeObject(request);
-        lastSentJson = jsonBody;  // 保存用于调试
+        lastSentJson = jsonBody;
 
-        // 调试输出（可选的，正式版可以注释掉）
-        Debug.Log($"[API请求] 历史消息数: {conversationHistory.Count}, Token估算: ~{jsonBody.Length / 4}");
+        Debug.Log($"[API请求] 历史消息数: {conversationHistory.Count}");
 
         using (UnityWebRequest webRequest = new UnityWebRequest(apiUrl, "POST"))
         {
@@ -190,7 +186,6 @@ public class AIChatManager : MonoBehaviour
                         conversationHistory.Add(new SimpleMessage { role = "assistant", content = aiReply });
                         TrimHistory();
 
-                        // 解析并执行指令
                         string displayMessage = ParseAndExecuteCommands(aiReply);
                         AppendToChat($"<color=#00BFFF>AI: {displayMessage}</color>");
                         UpdateStatus("就绪");
@@ -206,7 +201,7 @@ public class AIChatManager : MonoBehaviour
                 }
                 catch (System.Exception e)
                 {
-                    Debug.LogError($"解析失败: {e.Message}\n响应内容: {jsonResponse}");
+                    Debug.LogError($"解析失败: {e.Message}");
                     AppendToChat($"<color=#FF0000>AI: 响应解析失败</color>");
                     UpdateStatus("解析失败");
                 }
@@ -252,7 +247,18 @@ public class AIChatManager : MonoBehaviour
             }
         }
 
-        // 3. 添加功能列表
+        // 3. 添加背包信息
+        if (enableBackpackData && backpack != null)
+        {
+            string backpackInfo = GetBackpackInfoString();
+            if (backpackInfo != lastSentBackpackInfo || backpackInfo.Contains("空"))
+            {
+                sb.AppendLine($"[背包:{backpackInfo}]");
+                lastSentBackpackInfo = backpackInfo;
+            }
+        }
+
+        // 4. 添加功能列表
         if (enableFunctionList && availableFunctions.Count > 0)
         {
             sb.AppendLine("[可用功能:]");
@@ -262,7 +268,7 @@ public class AIChatManager : MonoBehaviour
             }
         }
 
-        // 4. 添加分隔线和玩家消息
+        // 5. 添加分隔线和玩家消息
         if (sb.Length > 0)
         {
             sb.AppendLine("---");
@@ -270,6 +276,36 @@ public class AIChatManager : MonoBehaviour
         sb.Append($"玩家: {originalMessage}");
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// 获取格式化的背包信息
+    /// </summary>
+    string GetBackpackInfoString()
+    {
+        if (backpack == null) return "无背包系统";
+
+        var items = backpack.GetAllItems();
+        if (items.Count == 0) return "空";
+
+        // 按名称统计
+        Dictionary<string, int> itemCounts = new Dictionary<string, int>();
+        foreach (var item in items)
+        {
+            string key = item.itemName;
+            if (itemCounts.ContainsKey(key))
+                itemCounts[key]++;
+            else
+                itemCounts[key] = 1;
+        }
+
+        string info = "";
+        foreach (var kvp in itemCounts)
+        {
+            info += $"{kvp.Key} x{kvp.Value} ";
+        }
+
+        return $"{backpack.GetTotalCount()}/{backpack.maxSlots}格: {info}";
     }
 
     /// <summary>
@@ -288,7 +324,6 @@ public class AIChatManager : MonoBehaviour
                 int y = int.Parse(moveMatch.Groups[2].Value);
                 int z = int.Parse(moveMatch.Groups[3].Value);
 
-                // 边界检查
                 if (mapManager != null)
                 {
                     if (x >= 0 && x < mapManager.mapWidth &&
@@ -319,7 +354,6 @@ public class AIChatManager : MonoBehaviour
     {
         while (conversationHistory.Count > maxHistoryMessages)
         {
-            // 保留系统提示词，删除最早的对话
             if (conversationHistory[0].role == "system")
             {
                 conversationHistory.RemoveAt(1);
@@ -346,9 +380,6 @@ public class AIChatManager : MonoBehaviour
 
     // ========== 公开方法 ==========
 
-    /// <summary>
-    /// 清空对话历史
-    /// </summary>
     public void ClearChat()
     {
         conversationHistory.Clear();
@@ -357,46 +388,18 @@ public class AIChatManager : MonoBehaviour
             chatDisplayText.text = "";
         AppendToChat("AI: 对话已重置，有什么可以帮你的吗？");
         UpdateStatus("已重置");
-        Debug.Log("[AIChatManager] 对话历史已清空");
     }
 
-    /// <summary>
-    /// 获取完整对话历史（用于调试）
-    /// </summary>
     public List<SimpleMessage> GetConversationHistory()
     {
         return conversationHistory;
     }
 
-    /// <summary>
-    /// 添加自定义系统消息
-    /// </summary>
     public void AddSystemMessage(string content)
     {
         conversationHistory.Add(new SimpleMessage { role = "system", content = content });
-        Debug.Log($"[AIChatManager] 添加系统消息: {content}");
     }
 
-    /// <summary>
-    /// 添加自定义功能
-    /// </summary>
-    public void AddFunction(FunctionInfo function)
-    {
-        availableFunctions.Add(function);
-        Debug.Log($"[AIChatManager] 添加功能: {function.functionName}");
-    }
-
-    /// <summary>
-    /// 移除功能
-    /// </summary>
-    public void RemoveFunction(string functionName)
-    {
-        availableFunctions.RemoveAll(f => f.functionName == functionName);
-    }
-
-    /// <summary>
-    /// 打印当前状态（调试用）
-    /// </summary>
     public void PrintDebugInfo()
     {
         Debug.Log($"=== AI Chat Manager 调试信息 ===");
@@ -404,18 +407,17 @@ public class AIChatManager : MonoBehaviour
         Debug.Log($"可用功能数: {availableFunctions.Count}");
         Debug.Log($"位置数据启用: {enablePositionData}");
         Debug.Log($"地图数据启用: {enableMapData}");
-        Debug.Log($"上次发送JSON长度: {lastSentJson.Length}");
+        Debug.Log($"背包数据启用: {enableBackpackData}");
+        if (backpack != null)
+            Debug.Log($"背包内容: {GetBackpackInfoString()}");
     }
 }
 
-/// <summary>
-/// 功能信息结构体
-/// </summary>
 [System.Serializable]
 public class FunctionInfo
 {
-    public string functionName;   // 功能名称
-    public string format;         // 调用格式
-    public string description;    // 描述
-    public string example;        // 示例
+    public string functionName;
+    public string format;
+    public string description;
+    public string example;
 }
